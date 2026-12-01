@@ -954,6 +954,14 @@ def _answer_once(client, tool, arguments, event_ids):
     # counts as replied, and a repeat of the item is acked, not answered twice.
     try:
         result = client.tool_call(tool, arguments, timeout=30)
+        if isinstance(result, dict) and result.get("isError") is True:
+            try:
+                failure = parse_tool_result(result)
+            except FilamentError:
+                failure = "MCP tool reported an error"
+            if isinstance(failure, dict):
+                failure = failure.get("error", failure.get("text", failure))
+            raise FilamentError(f"{tool} rejected: {failure}", rejected=True)
         inner = parse_tool_result(result)
     except FilamentError as e:
         _settle_answer(event_ids, replied=not e.rejected)
@@ -961,11 +969,14 @@ def _answer_once(client, tool, arguments, event_ids):
             _handle_delivery_ids(event_ids)
         raise
     except (urllib.error.URLError, OSError) as e:
+        if isinstance(e, urllib.error.HTTPError) and e.code == 429:
+            _settle_answer(event_ids, replied=False)
+            raise FilamentError(f"{tool} rate limited: {e}", rejected=True) from e
         _settle_answer(event_ids, replied=True)
         _handle_delivery_ids(event_ids)
         raise FilamentError(
-            f"reply: network error (outcome unknown, not retried): {e}")
-    if isinstance(inner, dict) and inner.get("error"):
+            f"reply: network error (outcome unknown, not retried): {e}") from e
+    if isinstance(inner, dict) and "error" in inner:
         # A tool-level error (e.g. a message_id that cannot be resolved)
         # means nothing was posted: the work stays pending.
         _settle_answer(event_ids, replied=False)

@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from urllib.error import HTTPError
 from unittest.mock import patch
 
 from test_context import FakeClient, filament, work_item
@@ -139,6 +140,36 @@ class CursorAdvanceTests(unittest.TestCase):
                                            '{"markdown_body": "Answer"}', 'greeting,question'), 0)
         self.assertEqual([c[0] for c in client.calls], ['message_principal'])
         self.assertEqual(self.pending()['ids'], ['other'])
+
+    def test_mcp_error_flag_preserves_pending_delivery(self):
+        self.deliver()
+        original = self.pending()
+        rejecting = FakeClient()
+        rejecting.tool_call = lambda *args, **kwargs: {
+            "isError": True,
+            "content": [{"type": "text", "text": "Invalid tool arguments"}],
+        }
+        with self.assertRaisesRegex(filament.FilamentError, "Invalid tool arguments"):
+            filament.cmd_call(rejecting, "message_principal",
+                              '{"markdown_body": "Answer"}', "other")
+        self.assertEqual(self.pending(), original)
+        self.assertNotIn("other", filament._load_replied())
+        self.assertEqual(filament.cmd_call(FakeClient(), "message_principal",
+                                           '{"markdown_body": "Answer"}', "other"), 0)
+        self.assertEqual(self.pending()["ids"], ["greeting", "question"])
+
+    def test_rate_limit_preserves_pending_delivery(self):
+        self.deliver()
+        original = self.pending()
+        error = HTTPError("http://localhost", 429, "Too Many Requests", {}, None)
+        throttled = FakeClient({"message_principal": error})
+        with self.assertRaisesRegex(filament.FilamentError, "rate limited"):
+            filament.cmd_call(throttled, "message_principal",
+                              '{"markdown_body": "Answer"}', "other")
+        self.assertEqual(self.pending(), original)
+        self.assertNotIn("other", filament._load_replied())
+        self.assertEqual(filament.cmd_call(FakeClient(), "message_principal",
+                                           '{"markdown_body": "Answer"}', "other"), 0)
 
     def test_an_answer_in_flight_blocks_a_second_one_without_acking(self):
         self.deliver()
