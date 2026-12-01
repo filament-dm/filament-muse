@@ -58,6 +58,9 @@ PENDING_DELIVERY_SECONDS = 3600
 # work state is best-effort, so an id answered once is never answered again
 # while it is still recorded here).
 REPLIED_MAX = 1000
+# An answer reserved in state/answering.json longer than this (twice the
+# reply's 30 s request timeout) had an unknown outcome and counts as replied.
+ANSWER_IN_FLIGHT_SECONDS = 60
 CONTEXT_LIMIT = 15
 CONTEXT_LIMIT_BACKCHANNEL = 15
 CONTEXT_KEYS = (
@@ -142,15 +145,22 @@ def _lock_info():
 
 
 def _touch_handling():
-    """Keep a fresh handling lock fresh while its turn still uses the CLI.
+    """Keep a fresh handling lock fresh while its own turn still uses the CLI.
 
     A turn that reads channels for minutes would otherwise outlive
     HANDLING_SECONDS, and a backstop would hand the same work to a second turn.
-    A stale lock is left alone: a backstop may already own that work.
+    Only the run that owns the lock (FILAMENT_RUN_START equal to its start)
+    refreshes it, so other work cannot keep an abandoned delivery locked. A
+    stale lock is left alone: a backstop may already own that work.
     """
+    try:
+        run_start = str(int(os.environ.get("FILAMENT_RUN_START", "")))
+    except ValueError:
+        return
     with _state_guard():
         content, age = _lock_info()
-        if content is None or "handling" not in content or age >= HANDLING_SECONDS:
+        if (content is None or "handling" not in content or age >= HANDLING_SECONDS
+                or content["start"] != run_start):
             return
         try:
             now = time.time()
@@ -178,10 +188,9 @@ def _touch_lock():
             pass
 
 
-def _load_replied():
-    """{event_id: epoch} of replies the CLI has made. No expiry."""
+def _load_epochs(name):
     try:
-        with open(state_path("replied.json")) as f:
+        with open(state_path(name)) as f:
             data = json.load(f)
     except (OSError, ValueError):
         return {}
@@ -189,6 +198,65 @@ def _load_replied():
         return {}
     return {eid: ts for eid, ts in data.items()
             if isinstance(ts, (int, float))}
+
+
+def _load_replied():
+    """{event_id: epoch} of replies the CLI has made. No expiry.
+
+    An answer still in flight after ANSWER_IN_FLIGHT_SECONDS had an unknown
+    outcome, so it counts as replied.
+    """
+    replied = _load_epochs("replied.json")
+    now = time.time()
+    for eid, ts in _load_epochs("answering.json").items():
+        if now - ts >= ANSWER_IN_FLIGHT_SECONDS:
+            replied.setdefault(eid, ts)
+    return replied
+
+
+def _save_answering(mapping):
+    os.makedirs(STATE_DIR, exist_ok=True)
+    tmp = state_path("answering.json.tmp")
+    with open(tmp, "w") as f:
+        json.dump(mapping, f)
+    os.replace(tmp, state_path("answering.json"))
+
+
+def _reserve_answer_locked(event_ids):
+    """Caller holds run.lock.guard. Check and reserve ``event_ids`` in one step.
+
+    Returns "in_flight" while another call is still sending an answer to any
+    of them, "answered" when every id is already replied to, else "reserved".
+    """
+    replied = _load_replied()
+    now = time.time()
+    answering = {}
+    for eid, ts in _load_epochs("answering.json").items():
+        if now - ts < ANSWER_IN_FLIGHT_SECONDS:
+            answering[eid] = ts
+        else:
+            replied.setdefault(eid, ts)
+    if any(e in answering for e in event_ids):
+        return "in_flight"
+    decision = "answered" if all(e in replied for e in event_ids) else "reserved"
+    if decision == "reserved":
+        answering.update({e: now for e in event_ids})
+    _save_replied(replied)
+    _save_answering(answering)
+    return decision
+
+
+def _settle_answer(event_ids, replied):
+    """Release a reservation; ``replied`` records the ids as answered."""
+    if not event_ids:
+        return
+    with _state_guard():
+        answering = _load_epochs("answering.json")
+        for eid in event_ids:
+            answering.pop(eid, None)
+        if replied:
+            _record_replied(event_ids)
+        _save_answering(answering)
 
 
 def _save_replied(mapping):
@@ -201,7 +269,7 @@ def _save_replied(mapping):
 
 
 def _record_replied(event_ids):
-    mapping = _load_replied()
+    mapping = _load_epochs("replied.json")
     now = time.time()
     for eid in event_ids:
         mapping[eid] = now
@@ -413,7 +481,7 @@ def cmd_self(client):
     return 0
 
 
-def cmd_call(client, tool, args_json, for_ids=""):
+def cmd_call(client, tool, args_json, for_ids=None):
     try:
         arguments = json.loads(args_json)
     except json.JSONDecodeError as e:
@@ -421,9 +489,9 @@ def cmd_call(client, tool, args_json, for_ids=""):
     if isinstance(arguments, dict):
         # A null argument means "not given"; the server rejects an explicit null.
         arguments = {k: v for k, v in arguments.items() if v is not None}
-    _touch_handling()
     event_ids = _split_ids(for_ids)
-    if event_ids:
+    _touch_handling()
+    if event_ids is not None:
         # An answer posted some other way than reply_with (message_principal,
         # a post without in_reply_to) is not marked read on the server, so
         # without this bookkeeping the restarted listener hands it over again.
@@ -847,54 +915,64 @@ def cmd_reply(client, with_json, body, for_ids):
 
 
 def _split_ids(for_ids):
-    return [e.strip() for e in (for_ids or "").split(",") if e.strip()]
+    """Ids from --for; None when the flag was not given."""
+    if for_ids is None:
+        return None
+    ids = [e.strip() for e in for_ids.split(",") if e.strip()]
+    if not ids:
+        raise FilamentError("--for has no event ids")
+    return ids
 
 
 def _answer_once(client, tool, arguments, event_ids):
     """Post an answer to ``event_ids`` exactly once, behind the duplicate guard."""
-    if event_ids and all(e in _load_replied() for e in event_ids):
+    event_ids = event_ids or []
+    # The handshake is idempotent and safe to retry, and nothing is reserved
+    # yet: a handshake failure leaves the item to come back fresh.
+    call_with_retry(client.handshake, None, "handshake")
+    # Check and reserve under one guard, so two runs cannot both send. The
+    # reservation is not a reply yet: nothing acks the ids until the outcome
+    # is known.
+    decision = "reserved"
+    if event_ids:
+        with _state_guard():
+            decision = _reserve_answer_locked(event_ids)
+    if decision == "in_flight":
+        raise FilamentError("another run is sending an answer to these "
+                            "messages; nothing sent", rejected=True)
+    if decision == "answered":
         # Duplicate guard: every id in this item was already replied to,
         # so ack it instead of posting a second reply.
         _handle_delivery_ids(event_ids)
-        call_with_retry(client.handshake, None, "handshake")
         call_with_retry(
             lambda: _ack_only(client, event_ids), None, "poll_work ack")
         diag(f"duplicate reply suppressed; acked {len(event_ids)} id(s)")
         print(json.dumps({"acked": event_ids}))
         return 0
-    # The handshake is idempotent and safe to retry. The reply itself gets
-    # exactly one attempt: the server accepts a second reply to the same
-    # message, so an unknown outcome counts as handled to prevent duplicates.
-    call_with_retry(client.handshake, None, "handshake")
-    # Record AFTER the handshake succeeds, immediately before the reply
-    # request: a handshake failure (network blip) must not mark the item
-    # replied — no reply was ever attempted, so the item must come back
-    # fresh. Once the reply is attempted, an unknown outcome (timeout,
-    # reset) counts as replied, so a repeat of the item is acked rather
-    # than answered twice.
-    newly_recorded_ids = set()
-    if event_ids:
-        with _state_guard():
-            newly_recorded_ids = set(event_ids) - _load_replied().keys()
-            _record_replied(event_ids)
+    # Exactly one attempt: the server accepts a second reply to the same
+    # message, so an unknown outcome (timeout, reset, unreadable result)
+    # counts as replied, and a repeat of the item is acked, not answered twice.
     try:
         result = client.tool_call(tool, arguments, timeout=30)
+        inner = parse_tool_result(result)
     except FilamentError as e:
-        if e.rejected:
-            with _state_guard():
-                mapping = _load_replied()
-                for event_id in newly_recorded_ids:
-                    mapping.pop(event_id, None)
-                _save_replied(mapping)
-        else:
+        _settle_answer(event_ids, replied=not e.rejected)
+        if not e.rejected:
             _handle_delivery_ids(event_ids)
         raise
     except (urllib.error.URLError, OSError) as e:
+        _settle_answer(event_ids, replied=True)
         _handle_delivery_ids(event_ids)
         raise FilamentError(
             f"reply: network error (outcome unknown, not retried): {e}")
+    if isinstance(inner, dict) and inner.get("error"):
+        # A tool-level error (e.g. a message_id that cannot be resolved)
+        # means nothing was posted: the work stays pending.
+        _settle_answer(event_ids, replied=False)
+        raise FilamentError(f"{tool} rejected: {inner['error']}", rejected=True)
+    _settle_answer(event_ids, replied=True)
     _handle_delivery_ids(event_ids)
-    print(json.dumps(parse_tool_result(result), indent=2))
+    print(json.dumps(inner, indent=2))
     return 0
 
 
@@ -1077,7 +1155,7 @@ def cmd_listen(client, deadline, wait, role="frontdoor"):
                     return 3
             time.sleep(2)
 
-        def delivered():
+        def delivered(out):
             with _state_guard():
                 # A reply may have cleared the delivery since it was saved;
                 # a handling mark with nothing pending would never be released.
@@ -1085,6 +1163,8 @@ def cmd_listen(client, deadline, wait, role="frontdoor"):
                 if _lock_info()[0] == lock_data and pending and pending["ids"]:
                     write_state("run.lock", json.dumps({
                         "start": run_start, "role": role, "handling": time.time()}))
+                    # The turn passes it back as FILAMENT_RUN_START to keep the lock.
+                    out["run_start"] = str(run_start)
 
         return _listen_loop(_ListeningClient(client, deadline, role), deadline, wait,
                             on_delivery=delivered)
@@ -1488,7 +1568,7 @@ def _listen_loop(client, deadline, wait, on_delivery=None):
                 out["work"] = fresh
                 out["timing"] = _timing(polled_at)
                 if _prepare_delivery(out) and on_delivery is not None:
-                    on_delivery()
+                    on_delivery(out)
                 print(json.dumps(out))
                 return 0
             _save_poll_cursor(inner.get("cursor"))
@@ -1509,7 +1589,7 @@ def _listen_loop(client, deadline, wait, on_delivery=None):
             out["work"] = fresh
             out["timing"] = _timing(polled_at)
             if _prepare_delivery(out) and on_delivery is not None:
-                on_delivery()
+                on_delivery(out)
             print(json.dumps(out))
             return 0
         if not announced:
@@ -1574,7 +1654,7 @@ def build_parser():
     pr.add_argument("--with", dest="with_json", required=True,
                     help="the work item's reply_with JSON object")
     pr.add_argument("--body", required=True, help="markdown reply body")
-    pr.add_argument("--for", dest="for_ids", default="",
+    pr.add_argument("--for", dest="for_ids", default=None,
                     help="comma-separated messages[].event_id of the item; "
                          "when all are already in replied.json the item is "
                          "acked instead of answered twice")
@@ -1585,7 +1665,7 @@ def build_parser():
     pc = sub.add_parser("call", help="generic tools/call passthrough")
     pc.add_argument("tool")
     pc.add_argument("args_json")
-    pc.add_argument("--for", dest="for_ids", default="",
+    pc.add_argument("--for", dest="for_ids", default=None,
                     help="comma-separated event ids this call answers: it is "
                          "made once, with the same duplicate guard and "
                          "bookkeeping as reply")
