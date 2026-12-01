@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from urllib.error import HTTPError
 from unittest.mock import patch
 
 from test_context import FakeClient, filament, work_item
@@ -99,6 +100,115 @@ class CursorAdvanceTests(unittest.TestCase):
         self.assertEqual(self.reply('greeting,question,other', FakeClient(polls=[{}])), 0)
         self.assertEqual(filament._load_cursor(), 'delivered')
         self.assertFalse((self.state / 'last_delivery.json').exists())
+
+    def test_call_for_answers_like_a_reply(self):
+        self.deliver()
+        client = FakeClient()
+        self.assertEqual(filament.cmd_call(client, 'message_principal',
+                                           '{"markdown_body": "Answer"}', 'greeting,question'), 0)
+        self.assertEqual([c[0] for c in client.calls], ['message_principal'])
+        self.assertTrue({'greeting', 'question'} <= filament._load_replied().keys())
+        self.assertEqual(self.pending(), {'cursor': 'delivered', 'ids': ['other']})
+
+    def test_call_for_already_answered_ids_acks_instead(self):
+        self.deliver()
+        filament._record_replied(['other'])
+        client = FakeClient(polls=[{}])
+        self.assertEqual(filament.cmd_call(client, 'message_principal',
+                                           '{"markdown_body": "Again"}', 'other'), 0)
+        self.assertEqual([c[0] for c in client.calls], ['poll_work'])
+        self.assertEqual(self.pending()['ids'], ['greeting', 'question'])
+
+    def test_call_without_for_leaves_delivery_pending(self):
+        self.deliver()
+        original = self.pending()
+        filament.cmd_call(FakeClient(), 'message_principal', '{"markdown_body": "Q?"}')
+        self.assertEqual(self.pending(), original)
+        self.assertTrue({'greeting', 'question', 'other'}.isdisjoint(filament._load_replied()))
+
+    def test_tool_level_rejection_keeps_the_work_pending(self):
+        self.deliver()
+        original = self.pending()
+        rejecting = FakeClient({'message_principal': {'error': 'message_id x not found'}})
+        with self.assertRaises(filament.FilamentError):
+            filament.cmd_call(rejecting, 'message_principal',
+                              '{"markdown_body": "Answer", "message_id": "x"}', 'greeting,question')
+        self.assertEqual(self.pending(), original)
+        self.assertTrue({'greeting', 'question'}.isdisjoint(filament._load_replied()))
+        client = FakeClient()
+        self.assertEqual(filament.cmd_call(client, 'message_principal',
+                                           '{"markdown_body": "Answer"}', 'greeting,question'), 0)
+        self.assertEqual([c[0] for c in client.calls], ['message_principal'])
+        self.assertEqual(self.pending()['ids'], ['other'])
+
+    def test_mcp_error_flag_preserves_pending_delivery(self):
+        self.deliver()
+        original = self.pending()
+        rejecting = FakeClient()
+        rejecting.tool_call = lambda *args, **kwargs: {
+            "isError": True,
+            "content": [{"type": "text", "text": "Invalid tool arguments"}],
+        }
+        with self.assertRaisesRegex(filament.FilamentError, "Invalid tool arguments"):
+            filament.cmd_call(rejecting, "message_principal",
+                              '{"markdown_body": "Answer"}', "other")
+        self.assertEqual(self.pending(), original)
+        self.assertNotIn("other", filament._load_replied())
+        self.assertEqual(filament.cmd_call(FakeClient(), "message_principal",
+                                           '{"markdown_body": "Answer"}', "other"), 0)
+        self.assertEqual(self.pending()["ids"], ["greeting", "question"])
+
+    def test_rate_limit_preserves_pending_delivery(self):
+        self.deliver()
+        original = self.pending()
+        error = HTTPError("http://localhost", 429, "Too Many Requests", {}, None)
+        throttled = FakeClient({"message_principal": error})
+        with self.assertRaisesRegex(filament.FilamentError, "rate limited"):
+            filament.cmd_call(throttled, "message_principal",
+                              '{"markdown_body": "Answer"}', "other")
+        self.assertEqual(self.pending(), original)
+        self.assertNotIn("other", filament._load_replied())
+        self.assertEqual(filament.cmd_call(FakeClient(), "message_principal",
+                                           '{"markdown_body": "Answer"}', "other"), 0)
+
+    def test_an_answer_in_flight_blocks_a_second_one_without_acking(self):
+        self.deliver()
+        with filament._state_guard():
+            self.assertEqual(filament._reserve_answer_locked(['other']), 'reserved')
+        original = self.pending()
+        client = FakeClient(polls=[{}])
+        with self.assertRaises(filament.FilamentError):
+            filament.cmd_call(client, 'message_principal', '{"markdown_body": "Again"}', 'other')
+        self.assertEqual(client.calls, [])
+        self.assertEqual(self.pending(), original)
+        self.assertNotIn('other', filament._load_replied())
+
+    def test_an_answer_left_in_flight_counts_as_replied(self):
+        self.deliver()
+        with filament._state_guard():
+            filament._reserve_answer_locked(['other'])
+        with patch.object(filament.time, 'time',
+                          return_value=1000 + filament.ANSWER_IN_FLIGHT_SECONDS):
+            self.assertIn('other', filament._load_replied())
+            client = FakeClient(polls=[{}])
+            self.assertEqual(filament.cmd_call(client, 'message_principal',
+                                               '{"markdown_body": "Again"}', 'other'), 0)
+        self.assertEqual([c[0] for c in client.calls], ['poll_work'])
+        self.assertEqual(self.pending()['ids'], ['greeting', 'question'])
+
+    def test_explicit_empty_for_is_refused(self):
+        self.deliver()
+        original = self.pending()
+        for value in ('', ' , '):
+            with self.subTest(value=value):
+                client = FakeClient()
+                with self.assertRaises(filament.FilamentError):
+                    filament.cmd_call(client, 'message_principal',
+                                      '{"markdown_body": "Answer"}', value)
+                with self.assertRaises(filament.FilamentError):
+                    self.reply(value, client)
+                self.assertEqual(client.calls, [])
+                self.assertEqual(self.pending(), original)
 
     def test_failed_reply_does_not_complete_delivery(self):
         self.deliver()

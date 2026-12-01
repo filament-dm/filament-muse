@@ -115,6 +115,41 @@ class ListenerResilienceTests(unittest.TestCase):
         self.assertEqual(json.loads((self.state / "run.lock").read_text()),
                          self.handling_of())
 
+    def test_cli_use_keeps_a_fresh_handling_lock_fresh(self):
+        self.handling_lock(age=200)
+        with patch.dict(os.environ, FILAMENT_RUN_START="900"):
+            filament.cmd_call(FakeClient(), "search_messages", '{"query": "asks"}')
+        self.assertEqual(os.stat(self.state / "run.lock").st_mtime, self.now)
+        self.now += 200
+        client = FakeClient()
+        self.assertEqual(self.run_cli(client, "listen", "--budget", "100",
+                                      "--role", "backstop"), 3)
+        self.assertEqual(client.calls, [])
+
+    def test_cli_use_leaves_a_stale_handling_lock_stale(self):
+        self.handling_lock(age=filament.HANDLING_SECONDS)
+        with patch.dict(os.environ, FILAMENT_RUN_START="900"):
+            filament.cmd_call(FakeClient(), "search_messages", '{"query": "asks"}')
+        self.assertEqual(os.stat(self.state / "run.lock").st_mtime,
+                         self.now - filament.HANDLING_SECONDS)
+
+    def test_cli_use_by_another_run_leaves_the_handling_lock_alone(self):
+        for run_start in ("1000", None):
+            with self.subTest(run_start=run_start), patch.dict(os.environ):
+                self.handling_lock(age=200)
+                if run_start is None:
+                    os.environ.pop("FILAMENT_RUN_START")
+                else:
+                    os.environ["FILAMENT_RUN_START"] = run_start
+                filament.cmd_call(FakeClient(), "search_messages", '{"query": "asks"}')
+                self.assertEqual(os.stat(self.state / "run.lock").st_mtime, self.now - 200)
+
+    def test_delivery_tells_the_turn_its_run_start(self):
+        client = FakeClient(polls=[{"work": [work_item()], "cursor": "after"}])
+        self.assertEqual(self.run_cli(client, "listen", "--budget", "100"), 0)
+        self.assertEqual(json.loads(self.stdout.getvalue())["run_start"], "1000")
+        self.assertEqual(json.loads((self.state / "run.lock").read_text())["start"], 1000)
+
     def test_delivery_with_nothing_to_answer_releases_the_lock(self):
         client = FakeClient(polls=[{"work": [work_item(reply_with=None)]}])
         self.assertEqual(self.run_cli(client, "listen", "--budget", "100"), 0)
