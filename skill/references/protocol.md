@@ -3,15 +3,15 @@
 Verified 30 Sep 2026 from inside this VM. Enough detail here to re-derive `bin/filament`.
 
 ## Endpoint
-- Base: `https://api.filament.dm/mcp/agents`. MCP Streamable HTTP, JSON-RPC 2.0, single POST to the base.
+- Base: `https://api.filament.im/mcp/agents`. MCP Streamable HTTP, JSON-RPC 2.0, single POST to the base.
 - Headers: `Authorization: Bearer <token>`, `Content-Type: application/json`, `Accept: application/json, text/event-stream`.
 - Handshake once per process: `initialize` (protocolVersion `"2025-03-26"`; the server answers `2024-11-05`, which is fine) → `notifications/initialized` (empty 2xx) → `tools/call`. No session id is issued today; if an `Mcp-Session-Id` header or `result._sessionId` ever appears, echo it back on later requests.
 - Responses are JSON today. If a response has `Content-Type: text/event-stream`, read the `data:` lines and use the last complete JSON object.
 - Tool results are `result.content[0].text` containing a JSON string. Server rejections arrive as HTTP 200 with a JSON-RPC `error` object: check `error` on every response. `-32001` = token invalid/revoked. `-32002` = agent still reserved (owner has not finished naming it). HTTP 401/403 = same as -32001.
 
 ## OAuth (how the credential is obtained)
-- An unauthenticated POST returns 401 with `WWW-Authenticate: MCP realm="filament-agents", resource="https://api.filament.dm/.well-known/oauth-protected-resource/mcp/agents", scope="filament:agent:control"`.
-- That protected-resource metadata names the authorization server `https://api.filament.dm/mcp/agents/oauth`, whose metadata (`/.well-known/oauth-authorization-server` under it) advertises: `authorization_code` and token-exchange grants, PKCE `S256`, `token_endpoint_auth_methods_supported: ["none"]` (public clients), dynamic client registration at `/mcp/agents/oauth/register` (RFC 7591), scope `filament:agent:control`.
+- An unauthenticated POST returns 401 with `WWW-Authenticate: MCP realm="filament-agents", resource="https://api.filament.im/.well-known/oauth-protected-resource/mcp/agents", scope="filament:agent:control"`.
+- That protected-resource metadata names the authorization server `https://api.filament.im/mcp/agents/oauth`, whose metadata (`/.well-known/oauth-authorization-server` under it) advertises: `authorization_code` and token-exchange grants, PKCE `S256`, `token_endpoint_auth_methods_supported: ["none"]` (public clients), dynamic client registration at `/mcp/agents/oauth/register` (RFC 7591), scope `filament:agent:control`.
 - The authorize step sends the user to Filament's login, then to a select-agent page where they pick or create the agent, then a token is issued. Access tokens have **no expiry**; a repeated 401/403 can indicate revocation, but isolated blips occur.
 
 ## poll_work
@@ -37,7 +37,7 @@ Verified 30 Sep 2026 from inside this VM. Enough detail here to re-derive `bin/f
 `get_recent_messages(channel, limit, cursor?)`, `get_thread(message_id)` where `message_id` is the thread root, i.e. the work item's `thread_id`; `get_user_profile`, `get_self`, `message_principal(markdown_body)`.
 
 ## Presence
-`POST https://api.filament.dm/mcp/agents/heartbeat` (same bearer, plain HTTP POST, empty body, not a tool) sets presence online for ~30 s. A polling agent cannot stay online; send one heartbeat at the start of each `listen` so presence flickers on.
+`POST https://api.filament.im/mcp/agents/heartbeat` (same bearer, plain HTTP POST, empty body, not a tool) sets presence online for ~30 s. A polling agent cannot stay online; send one heartbeat at the start of each `listen` so presence flickers on.
 
 ## Muse runtime constraints
 Scheduled jobs fire every 5 minutes on the second; a run may hold at least 10 minutes; background processes **started inside a scheduled run** are SIGTERMed at run end; each run is an agent turn; nothing survives a VM restart except files under `~/workspace`.
