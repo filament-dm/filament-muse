@@ -38,10 +38,10 @@ import dynamic_credentials as dc
 SKILL_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 STATE_DIR = os.path.join(SKILL_DIR, "state")
 
-BASE_URL = "https://api.filament.dm/mcp/agents"
+BASE_URL = "https://api.filament.im/mcp/agents"
 HEARTBEAT_URL = BASE_URL + "/heartbeat"
-ALLOWED_HOSTS = ["api.filament.dm"]
-CREDENTIAL_NAME = "custom.filament-oauth"
+ALLOWED_HOSTS = ["api.filament.im"]
+CREDENTIAL_NAME = "custom.filament-im"
 CLIENT_INFO = {"name": "filament-skill", "version": "1.0"}
 
 AUTH_ERROR_CODES = {-32001, -32002}
@@ -84,7 +84,7 @@ PROFILE_IMAGE_TYPES = {
     ".png": "image/png",
     ".jpg": "image/jpeg",
 }
-UPLOAD_URL = "https://api.filament.dm/mcp/agents/upload"
+UPLOAD_URL = "https://api.filament.im/mcp/agents/upload"
 AVATAR_DIR = os.path.expanduser("~/workspace/avatars")
 # state/media/ file extension by Content-Type, when the server sends one.
 CONTENT_TYPE_EXT = {

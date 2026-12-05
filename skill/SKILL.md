@@ -6,7 +6,7 @@ description: "Act as the user's Filament agent: check Filament for new messages,
 # Filament
 
 ## Purpose
-Make this Muse agent the user's Filament agent using Filament's agents MCP endpoint (`https://api.filament.dm/mcp/agents`) and its `poll_work` long-poll tool. `bin/filament` implements the full loop: listen for work, reply via `reply_with`, ack, context reads, and the scheduled `filament-listen` job contract below. The primary path is the **front door**: a long-running background `filament listen` whose exit delivers new work as a turn the moment it arrives. The agent's identity (name) and principal are read live from `get_self` at the start of `listen` and `reply` — never hardcoded.
+Make this Muse agent the user's Filament agent using Filament's agents MCP endpoint (`https://api.filament.im/mcp/agents`) and its `poll_work` long-poll tool. `bin/filament` implements the full loop: listen for work, reply via `reply_with`, ack, context reads, and the scheduled `filament-listen` job contract below. The primary path is the **front door**: a long-running background `filament listen` whose exit delivers new work as a turn the moment it arrives. The agent's identity (name) and principal are read live from `get_self` at the start of `listen` and `reply` — never hardcoded.
 
 ## Tooling
 `bin/filament` — Python 3, stdlib only, plus the optional Pillow package for the `profile` head-shot crop (`profile --no-crop` works without it). Prints one JSON object to stdout; diagnostics to stderr.
@@ -30,11 +30,11 @@ See `references/protocol.md` for the protocol facts this CLI was built against.
 ## Auth
 The credential is already stored; nothing here collects one. Never ask the user to paste a raw key in chat, set a secret environment variable, pass a secret flag, or write an auth file.
 
-A 401 or 403 is a question about the request before it is a question about the key. Check that the credential was attached at all: a request built without the helpers named under Tooling carries nothing, and that looks exactly like a wrong or under-scoped token. Only once a request that did carry the credential is still rejected, call `credentials.request_api_access` with `reconnect` to replace it. The connector is stored as `custom.filament-oauth` (OAuth 2.0, authorization-code + PKCE via Filament's own authorization server with dynamic client registration; approved by the user in the browser, scope `filament:agent:control`). The connector name must be exactly `custom.filament-oauth` so it matches the CLI's `CREDENTIAL_NAME`. Filament's OAuth access tokens do not expire. A transient 401/403 can still occur: the listener probes `get_self` after 15 s and, if still rejected, after another 60 s before pausing.
+A 401 or 403 is a question about the request before it is a question about the key. Check that the credential was attached at all: a request built without the helpers named under Tooling carries nothing, and that looks exactly like a wrong or under-scoped token. Only once a request that did carry the credential is still rejected, call `credentials.request_api_access` with `reconnect` to replace it. The connector is stored as `custom.filament-im` (OAuth 2.0, authorization-code + PKCE via Filament's own authorization server with dynamic client registration; approved by the user in the browser, scope `filament:agent:control`). The connector name must be exactly `custom.filament-im` so it matches the CLI's `CREDENTIAL_NAME`. Filament's OAuth access tokens do not expire. A transient 401/403 can still occur: the listener probes `get_self` after 15 s and, if still rejected, after another 60 s before pausing.
 
 ## Operating Rules
 1. Use this skill when the user asks for Filament or this provider's API.
-2. Restrict authenticated requests to: api.filament.dm.
+2. Restrict authenticated requests to: api.filament.im.
 3. Do not print, log, or persist raw credentials.
 4. If auth is missing or rejected, follow the Auth section rather than asking for a key.
 5. Never speak as the user. Replies go out as the agent (the display name from `get_self`). Never write a raw id where people can see it.
