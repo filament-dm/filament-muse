@@ -99,6 +99,10 @@ fi
 
 # Build and validate the payload BEFORE consuming either kind of wake.
 printf '%s' "$PAYLOAD" | jq -se 'length == 1 and (.[0] | type == "object")' >/dev/null 2>&1 || quiet "invalid wake payload"
+# wake terminates its shell, so it runs in a subshell. State is recorded only
+# after the wake was accepted; a refused wake is retried on the next poll.
+rc=0
+( wake "$WAKE_TEXT" "$PAYLOAD" ) || rc=$?
+[ "$rc" -eq 0 ] || exit "$rc"
 # The runtime suppresses state writes on dry runs.
 hook_state_set "$NEXT_STATE"
-wake "$WAKE_TEXT" "$PAYLOAD"

@@ -19,7 +19,7 @@ class BootHookTests(unittest.TestCase):
         self.runtime = self.root / 'runtime.sh'
         self.runtime.write_text('''
 silent() { printf 'silent:%s\\n' "$1"; exit 0; }
-wake() { printf 'wake:%s\\n' "$2"; }
+wake() { printf 'wake:%s\\n' "$2"; [ "${WAKE_FAILS:-0}" = 1 ] && exit 3; exit 0; }
 hook_state_get() { printf '%s' "$TEST_STATE"; }
 hook_state_set() { printf 'state:%s\\n' "$1"; }
 cat() {
@@ -42,7 +42,7 @@ date() { printf '%s' "${TEST_NOW:-10000}"; }
         values.update(env)
         result = subprocess.run(['/bin/bash', str(HOOK)], env=values,
                                 capture_output=True, text=True)
-        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.returncode, int(env.get('EXPECT_RC', 0)), result.stderr)
         return result.stdout.splitlines()
 
     @staticmethod
@@ -54,11 +54,11 @@ date() { printf '%s' "${TEST_NOW:-10000}"; }
                 'silent:frontdoor down; grace started']
 
     def health_wake(self, state, now=10000, uptime=900, ensure=None, notify=True):
-        return [self.line('state', dict(state, last_health_wake=now,
-                                       notified_down_since=state['down_since'])),
-                self.line('wake', dict(event='listener_down', down_since=state['down_since'],
+        return [self.line('wake', dict(event='listener_down', down_since=state['down_since'],
                                       uptime_secs=uptime, ensure=ensure or {'listener': 'none'},
-                                      notify=notify))]
+                                      notify=notify)),
+                self.line('state', dict(state, last_health_wake=now,
+                                       notified_down_since=state['down_since']))]
 
     def test_paused_and_healthy_clear_outage(self):
         boot = {'wake_boot_id': 'boot-one', 'wake_boot_time': 9900}
@@ -81,9 +81,9 @@ date() { printf '%s' "${TEST_NOW:-10000}"; }
                 self.assertEqual(self.run_hook(TEST_UPTIME='900', TEST_ENSURE=json.dumps(status)),
                                  self.grace())
                 self.assertEqual(self.run_hook(TEST_ENSURE=json.dumps(status)),
-                                 [self.line('state', {'wake_boot_id': 'boot-one'}),
-                                  self.line('wake', dict(event='vm_replaced', boot_id='boot-one',
-                                                        uptime_secs=60, ensure=status))])
+                                 [self.line('wake', dict(event='vm_replaced', boot_id='boot-one',
+                                                        uptime_secs=60, ensure=status)),
+                                  self.line('state', {'wake_boot_id': 'boot-one'})])
 
     def test_grace_and_cooldown_boundaries(self):
         for age in (30, 89):
@@ -129,10 +129,10 @@ date() { printf '%s' "${TEST_NOW:-10000}"; }
         state = {'wake_boot_id': 'old-boot', 'down_since': 9000,
                  'last_health_wake': 9990, 'notified_down_since': 9000}
         lines = self.run_hook(TEST_STATE=json.dumps(state))
-        self.assertEqual(lines, [self.line('state', {'wake_boot_id': 'boot-one'}),
-                                 self.line('wake', dict(event='vm_replaced', boot_id='boot-one',
-                                                       uptime_secs=60, ensure={'listener': 'none'}))])
-        lines = self.run_hook(TEST_STATE=lines[0][6:])
+        self.assertEqual(lines, [self.line('wake', dict(event='vm_replaced', boot_id='boot-one',
+                                                       uptime_secs=60, ensure={'listener': 'none'})),
+                                 self.line('state', {'wake_boot_id': 'boot-one'})])
+        lines = self.run_hook(TEST_STATE=lines[1][6:])
         self.assertEqual(lines, self.grace({'wake_boot_id': 'boot-one'}))
         state = json.loads(lines[0][6:])
         self.assertEqual(self.run_hook(TEST_STATE=json.dumps(state), TEST_NOW='10090', TEST_UPTIME='150'),
@@ -140,9 +140,9 @@ date() { printf '%s' "${TEST_NOW:-10000}"; }
 
     def test_approximate_boot_dedupe(self):
         for boot in ('', 'unknown'):
-            expected = [self.line('state', {'wake_boot_time': 9900}),
-                        self.line('wake', dict(event='vm_replaced', boot_id=boot, uptime_secs=60,
-                                              ensure={'listener': 'none'}))]
+            expected = [self.line('wake', dict(event='vm_replaced', boot_id=boot, uptime_secs=60,
+                                              ensure={'listener': 'none'})),
+                        self.line('state', {'wake_boot_time': 9900})]
             self.assertEqual(self.run_hook(TEST_BOOT=boot), expected)
             for previous in (9780, 9900, 10020):
                 state = {'wake_boot_time': previous}
@@ -212,10 +212,22 @@ date() { printf '%s' "${TEST_NOW:-10000}"; }
 
     def test_wake_text(self):
         with self.runtime.open('a') as f:
-            f.write('\nwake() { printf "wake-text:%s\\n" "$1"; }\n')
-        self.assertEqual(self.run_hook(), [self.line('state', {'wake_boot_id': 'boot-one'}),
-                         'wake-text:VM was replaced (uptime 60s < 15min) and no live frontdoor is present'])
+            f.write('\nwake() { printf "wake-text:%s\\n" "$1"; exit 0; }\n')
+        self.assertEqual(self.run_hook(), [
+                         'wake-text:VM was replaced (uptime 60s < 15min) and no live frontdoor is present',
+                         self.line('state', {'wake_boot_id': 'boot-one'})])
         self.assertEqual(self.run_hook(TEST_UPTIME='900', TEST_STATE='{"down_since":9910}'),
-                         [self.line('state', {'down_since': 9910, 'last_health_wake': 10000,
-                                              'notified_down_since': 9910}),
-                          'wake-text:Filament frontdoor down since 9910 (90s) and not healed'])
+                         ['wake-text:Filament frontdoor down since 9910 (90s) and not healed',
+                          self.line('state', {'down_since': 9910, 'last_health_wake': 10000,
+                                              'notified_down_since': 9910})])
+
+    def test_refused_wake_records_no_state_and_retries(self):
+        boot = self.line('wake', dict(event='vm_replaced', boot_id='boot-one', uptime_secs=60,
+                                      ensure={'listener': 'none'}))
+        self.assertEqual(self.run_hook(WAKE_FAILS='1', EXPECT_RC='3'), [boot])
+        self.assertEqual(self.run_hook(), [boot, self.line('state', {'wake_boot_id': 'boot-one'})])
+        state = {'down_since': 9800, 'last_health_wake': 9300, 'notified_down_since': 9800}
+        down = self.health_wake(state, notify=False)
+        self.assertEqual(self.run_hook(TEST_UPTIME='900', TEST_STATE=json.dumps(state),
+                                       WAKE_FAILS='1', EXPECT_RC='3'), down[:1])
+        self.assertEqual(self.run_hook(TEST_UPTIME='900', TEST_STATE=json.dumps(state)), down)
