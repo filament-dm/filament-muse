@@ -160,8 +160,8 @@ class ListenerResilienceTests(unittest.TestCase):
         # must not leave a handling lock that nothing would release.
         prepare = filament._prepare_delivery
 
-        def answered_at_once(out):
-            result = prepare(out)
+        def answered_at_once(out, *held):
+            result = prepare(out, *held)
             (self.state / "last_delivery.json").unlink()
             return result
 

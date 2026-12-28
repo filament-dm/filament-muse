@@ -30,7 +30,8 @@ class CursorAdvanceTests(unittest.TestCase):
 
     def pending(self):
         delivery = json.loads((self.state / 'last_delivery.json').read_text())
-        delivery.pop('since', None)
+        for field in ('since', 'seen', 'last'):
+            delivery.pop(field, None)
         return delivery
 
     def deliver(self, budget=100):
