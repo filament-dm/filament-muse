@@ -40,9 +40,9 @@ Verified 30 Sep 2026 from inside this VM. Enough detail here to re-derive `bin/f
 `POST https://api.filament.im/mcp/agents/heartbeat` (same bearer, plain HTTP POST, empty body, not a tool) sets presence online for ~30 s. A polling agent cannot stay online; send one heartbeat at the start of each `listen` so presence flickers on.
 
 ## Muse runtime constraints
-Scheduled jobs fire every 5 minutes on the second; a run may hold at least 10 minutes; background processes **started inside a scheduled run** are SIGTERMed at run end; each run is an agent turn; nothing survives a VM restart except files under `~/workspace`.
+Part C, step 2 of the Muse setup guide sets the `filament-listen` interval. Each scheduled run is an agent turn and can last at least 10 minutes. Background processes **started inside a scheduled run** are SIGTERMed at run end. Only files under `~/workspace` survive a VM restart.
 
-Verified 30 Sep 2026: a command started in the background **from the chat** (exec `background: true`) survives between turns, and when it exits Muse receives a new turn carrying its full stdout ("Background exec command tool output"). This is the front door: a long-running `filament listen` in the background delivers work to Muse the moment it arrives. It dies on a VM restart, so the 5-minute job stays as the backstop.
+Verified 30 Sep 2026: a command started in the background **from the chat** (exec `background: true`) survives between turns, and when it exits Muse receives a new turn carrying its full stdout ("Background exec command tool output"). This is the front door: a long-running `filament listen` in the background delivers work to Muse the moment it arrives. It dies on a VM restart, so the scheduled `filament-listen` job stays as the backstop.
 
 Also verified 30 Sep 2026: a process the CLI detaches itself (the old `filament ensure` detached start, since removed) is NOT tracked by the chat runtime — it runs fine, but its exit does **not** deliver a turn. `filament ensure` is now the status check only (`alive`/`handling`/`paused`/`none`) and never starts a listener. From a chat turn, the front-door listener must be started via the background-exec form (`filament listen --hours 6 --wait 30 --role frontdoor` in the background).
 
