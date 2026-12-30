@@ -1378,6 +1378,9 @@ def _result_messages(result):
     """Pull a message list out of a parsed tool result, defensively."""
     inner = parse_tool_result(result)
     if isinstance(inner, dict):
+        if isinstance(inner.get("replies"), list):
+            root = inner.get("root")
+            return ([root] if isinstance(root, dict) else []) + inner["replies"]
         msgs = inner.get("messages")
         return msgs if isinstance(msgs, list) else []
     return inner if isinstance(inner, list) else []
