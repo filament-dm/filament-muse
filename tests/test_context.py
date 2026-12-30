@@ -154,6 +154,19 @@ class ContextTests(unittest.TestCase):
                 self.assertIn(item["messages"][0], item["context"])
                 self.assertNotIn("context_cursor", item)
 
+    def test_thread_includes_root_and_replies_from_get_thread(self):
+        root = {"event_id": "root", "body": "Which date?", "ts": 1}
+        reply = {"event_id": "reply", "body": "Friday", "ts": 2}
+        for parent in (root, None):
+            with self.subTest(parent=parent):
+                client = FakeClient({
+                    "get_recent_messages": {"messages": []},
+                    "get_thread": {"root": parent, "replies": [reply]},
+                })
+                item = work_item(thread_id="root")
+                filament._enrich_items(client, [item], self.now + 100)
+                self.assertEqual(item["thread"], [root, reply] if parent else [reply])
+
     def test_thread_sorted_newest_50_and_media_precedence(self):
         room_media = [{"url": "mxc://room/image"}]
         thread_media = [{"url": "mxc://thread/image"}]
