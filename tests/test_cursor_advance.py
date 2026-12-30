@@ -1,6 +1,5 @@
 import contextlib
 import io
-import itertools
 import json
 from pathlib import Path
 import tempfile
@@ -30,7 +29,8 @@ class CursorAdvanceTests(unittest.TestCase):
 
     def pending(self):
         delivery = json.loads((self.state / 'last_delivery.json').read_text())
-        delivery.pop('since', None)
+        for key in ('since', 'routes', 'attempts', 'last'):
+            delivery.pop(key, None)
         return delivery
 
     def deliver(self, budget=100):
@@ -49,6 +49,7 @@ class CursorAdvanceTests(unittest.TestCase):
     def test_delivery_records_all_ids_in_both_poll_branches(self):
         for budget in (100, 10):
             with self.subTest(budget=budget):
+                (self.state / 'last_delivery.json').unlink(missing_ok=True)
                 self.deliver(budget)
                 self.assertEqual(self.pending(), {'cursor': 'delivered',
                                                  'ids': ['greeting', 'question', 'other']})
@@ -57,6 +58,7 @@ class CursorAdvanceTests(unittest.TestCase):
     def test_delivery_carries_poll_and_handoff_times(self):
         for budget in (100, 10):
             with self.subTest(budget=budget):
+                (self.state / 'last_delivery.json').unlink(missing_ok=True)
                 out = io.StringIO()
                 items = [work_item(messages=[{'event_id': 'q'}])]
                 client = FakeClient(polls=[{'work': items, 'cursor': 'delivered'}])
@@ -332,10 +334,9 @@ class CursorAdvanceTests(unittest.TestCase):
                     if budget == 100:
                         polls.append({'work': [], 'cursor': 'also-unsafe'})
                     client = FakeClient(polls=polls)
-                    times = [1000, 1095] if budget == 100 else [1000, 1000]
-                    clock = itertools.chain(times, itertools.repeat(times[-1]))
-                    with patch.object(filament.time, 'time', side_effect=lambda: next(clock)), \
+                    with patch.object(filament.time, 'time', return_value=1000) as clock, \
                             patch.object(filament.time, 'sleep') as sleep:
+                        sleep.side_effect = lambda _: setattr(clock, 'return_value', 1095)
                         self.assertEqual(filament._listen_loop(client, 1000 + budget, 30), 3)
                     if budget == 100:
                         # The held-back cursor would return the same page, so
@@ -350,6 +351,7 @@ class CursorAdvanceTests(unittest.TestCase):
         filament._record_replied(['old', 'history'])
         for budget in (100, 10):
             with self.subTest(budget=budget):
+                (self.state / 'last_delivery.json').unlink(missing_ok=True)
                 item = work_item(messages=[{'event_id': 'old'}, {'event_id': 'new'}])
                 client = FakeClient({'get_recent_messages': {'messages': [
                     {'event_id': 'history'}]}}, polls=[{'work': [item], 'cursor': 'new-cursor'}])
@@ -380,8 +382,9 @@ class CursorAdvanceTests(unittest.TestCase):
             self.reply('greeting,question,other', FakeClient(polls=[down] * 4))
         self.assertEqual(filament._load_cursor(), 'delivered')
 
-    def test_stale_pending_delivery_is_given_up(self):
-        self.deliver()
+    def test_stale_legacy_delivery_is_given_up(self):
+        filament.write_state('last_delivery.json', json.dumps(
+            {'cursor': 'delivered', 'ids': ['legacy'], 'since': 1000}))
         self.assertEqual(json.loads((self.state / 'last_delivery.json').read_text())['since'], 1000)
         with patch.object(filament.time, 'time',
                           return_value=1000 + filament.PENDING_DELIVERY_SECONDS + 1):

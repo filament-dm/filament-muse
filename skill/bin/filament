@@ -228,6 +228,7 @@ def _reserve_answer_locked(event_ids):
     Returns "in_flight" while another call is still sending an answer to any
     of them, "answered" when every id is already replied to, else "reserved".
     """
+    _check_holds(event_ids)
     replied = _load_replied()
     now = time.time()
     answering = {}
@@ -274,6 +275,12 @@ def _record_replied(event_ids):
     for eid in event_ids:
         mapping[eid] = now
     _save_replied(mapping)
+    holds = _holds()
+    resolved = [eid for eid in event_ids if eid in holds and holds[eid]["status"] == "retrying"]
+    if resolved:
+        for eid in resolved:
+            holds[eid]["status"] = "answered"
+        _save_delivery_locked(holds, "quarantine.json")
 
 
 class FilamentError(Exception):
@@ -539,7 +546,9 @@ def cmd_ack(client, event_ids):
     # The ids leave the pending delivery before the network call: once the
     # cursor moves past them the next poll acknowledges them, so an ack that
     # never lands cannot hold the cursor back.
-    _record_replied(event_ids)
+    with _state_guard():
+        _check_holds(event_ids)
+        _record_replied(event_ids)
     _handle_delivery_ids(event_ids)
     call_with_retry(client.handshake, None, "handshake")
     result = call_with_retry(
@@ -1232,7 +1241,7 @@ def _release_handling_locked(done):
 def _load_delivery_locked():
     """Caller holds run.lock.guard for the entire state transition.
 
-    A pending delivery older than PENDING_DELIVERY_SECONDS is given up: its
+    A legacy delivery without retry routes older than PENDING_DELIVERY_SECONDS is given up: its
     cursor becomes state/cursor so one item that never comes back cannot hold
     the cursor forever. An unreadable file is dropped the same way.
     """
@@ -1251,7 +1260,8 @@ def _load_delivery_locked():
         _remove_state("last_delivery.json")
         return None
     since = delivery.get("since")
-    if isinstance(since, (int, float)) and time.time() - since > PENDING_DELIVERY_SECONDS:
+    if (isinstance(since, (int, float)) and time.time() - since > PENDING_DELIVERY_SECONDS
+            and (not delivery.get("routes") or all(i in _load_replied() for i in delivery["ids"]))):
         diag(f"giving up on {len(delivery['ids'])} unhandled id(s) after "
              f"{PENDING_DELIVERY_SECONDS} s")
         _save_cursor(delivery["cursor"])
@@ -1260,13 +1270,13 @@ def _load_delivery_locked():
     return delivery
 
 
-def _save_delivery_locked(delivery):
+def _save_delivery_locked(delivery, name="last_delivery.json"):
     """Caller holds run.lock.guard; each write owns its temporary file."""
     fd, tmp = tempfile.mkstemp(prefix="last_delivery.", suffix=".tmp", dir=STATE_DIR)
     try:
         with os.fdopen(fd, "w") as f:
             json.dump(delivery, f)
-        os.replace(tmp, state_path("last_delivery.json"))
+        os.replace(tmp, state_path(name))
     finally:
         if os.path.exists(tmp):
             os.remove(tmp)
@@ -1286,25 +1296,211 @@ def _handle_delivery_ids(event_ids):
         delivery = _load_delivery_locked()
         if delivery is None:
             return
-        handled = set(event_ids)
-        remaining = [eid for eid in delivery["ids"] if eid not in handled]
-        if remaining == delivery["ids"]:
+        _finish_locked(delivery, event_ids)
+
+
+def _finish_locked(delivery, event_ids):
+    handled = set(event_ids)
+    remaining = [eid for eid in delivery["ids"] if eid not in handled]
+    if remaining == delivery["ids"]:
+        return
+    if remaining:
+        delivery["ids"] = remaining
+        _save_delivery_locked(delivery)
+    else:
+        _save_cursor(delivery["cursor"])
+        _remove_state("last_delivery.json")
+    _release_handling_locked(not remaining)
+
+
+def _check_holds(event_ids):
+    holds = _holds()
+    if all(e in holds and holds[e]["status"] == "answered" for e in event_ids):
+        if all(e in _load_replied() for e in event_ids):
             return
-        if remaining:
-            delivery["ids"] = remaining
-            _save_delivery_locked(delivery)
+    if any(e in holds and holds[e]["status"] != "retrying" for e in event_ids):
+        raise FilamentError("Message is quarantined")
+
+
+def _holds():
+    try:
+        with open(state_path("quarantine.json")) as f:
+            holds = json.load(f)
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as exc:
+        raise FilamentError("Cannot read quarantine.json") from exc
+    if not isinstance(holds, dict) or not all(isinstance(v, dict) for v in holds.values()):
+        raise FilamentError("Invalid quarantine.json")
+    return holds
+
+
+def _route(item, eid):
+    route = {key: item[key] for key in ("channel_id", "thread_id", "is_backchannel",
+                                        "is_direct") if key in item}
+    reply = item["reply_with"]
+    args = {k: v for k, v in reply.get("args", {}).items()
+            if k in ("channel", "message_id", "in_reply_to", "placement")}
+    if len(item["messages"]) > 1:
+        if reply.get("tool") == "reply_in_thread":
+            args["message_id"] = eid
+        elif reply.get("tool") == "post_message":
+            args["in_reply_to"] = eid
+    route["reply_with"] = {"tool": reply.get("tool"), "args": args}
+    return route
+
+
+def _hold_locked(delivery, eid, reason):
+    holds = _holds()
+    if eid in holds or eid in _load_replied() or eid in _load_epochs("answering.json"):
+        raise FilamentError("Message already held, answered or in flight")
+    holds[eid] = dict(delivery["routes"][eid], reason=reason, since=int(time.time()),
+                      status="held")
+    _save_delivery_locked(holds, "quarantine.json")
+    _finish_locked(delivery, [eid])
+    return {"event_id": eid, "reason": reason, "channel_id": holds[eid].get("channel_id")}
+
+
+def _redact_embeds(value, hidden):
+    if isinstance(value, list):
+        for child in value:
+            _redact_embeds(child, hidden)
+    elif isinstance(value, dict):
+        eid = value.get("event_id")
+        if eid and eid in hidden:
+            value.clear()
+            value["event_id"] = eid
         else:
-            _save_cursor(delivery["cursor"])
-            _remove_state("last_delivery.json")
-        _release_handling_locked(not remaining)
+            for child in value.values():
+                _redact_embeds(child, hidden)
+
+
+def _isolated(route, msg):
+    message = {k: v for k, v in msg.items() if k not in ("quote", "rechat")}
+    return dict(route, messages=[message], context=[], isolated=True)
+
+
+def _read_single(client, eid, route):
+    result = parse_tool_result(client.tool_call("get_thread", {"message_id": eid}))
+    if isinstance(result, dict):
+        rows = [result.get("root")] + (result.get("replies") or result.get("messages") or [])
+    else:
+        rows = result if isinstance(result, list) else []
+    for msg in rows:
+        if isinstance(msg, dict) and msg.get("event_id") == eid and not msg.get("redacted"):
+            return _isolated(route, msg)
+    return None
+
+
+def cmd_quarantine(client, args):
+    with _state_guard():
+        holds = _holds()
+        if args.list:
+            replied = _load_replied()
+            print(json.dumps({eid: h for eid, h in holds.items()
+                              if h["status"] in ("held", "retrying") and eid not in replied}))
+            return 0
+        eid = args.retry or args.dismiss
+        if not eid:
+            delivery = _load_delivery_locked() or {}
+            last = [i for i in delivery.get("last", []) if i in delivery["ids"]]
+            eid = args.event_id or (last[0] if last and len(delivery["last"]) == 1 else None)
+            if eid not in last:
+                raise FilamentError("Specify one id from the current delivery")
+            print(json.dumps({"quarantined": [_hold_locked(delivery, eid, "safety")]}))
+            return 0
+        hold = holds.get(eid)
+        if (not hold or hold["status"] not in ("held", "retrying") or eid in _load_replied()
+                or eid in _load_epochs("answering.json")):
+            raise FilamentError("No outstanding hold for this id")
+        if args.dismiss:
+            hold["status"] = "dismissed"
+            _save_delivery_locked(holds, "quarantine.json")
+            print(json.dumps({"dismissed": eid}))
+            return 0
+        if hold["status"] != "held":
+            raise FilamentError("Retry already issued")
+    call_with_retry(client.handshake, None, "handshake")
+    route = {k: v for k, v in hold.items() if k not in ("reason", "since", "status")}
+    item = _read_single(client, eid, route)
+    if item is None:
+        raise FilamentError("Message unavailable, still held")
+    with _state_guard():
+        holds = _holds()
+        if holds.get(eid) != hold or eid in _load_replied():
+            raise FilamentError("Hold changed during lookup")
+        holds[eid]["status"] = "retrying"
+        _save_delivery_locked(holds, "quarantine.json")
+    print(json.dumps({"work": [item]}))
+    return 0
+
+
+def _recover_delivery(client, deadline):
+    with _state_guard():
+        delivery = _load_delivery_locked()
+        if not delivery or not delivery.get("routes"):
+            return None
+        routes = delivery["routes"]
+        held = _holds()
+        if held.keys() & set(delivery["ids"]):
+            _finish_locked(delivery, held)
+        finished = _load_replied().keys() | held.keys()
+        ids = [i for i in delivery["ids"] if i in routes and i not in finished]
+        if not ids:
+            return None
+        if finished.intersection(delivery["ids"]):
+            _finish_locked(delivery, finished)
+        attempts = delivery["attempts"]
+        eid = min(ids, key=lambda i: attempts.get(i, 0))
+        if attempts.get(eid, 0) >= 3:
+            return {"work": [], "quarantined": [_hold_locked(delivery, eid, "delivery_failed")]}
+        cursor = _load_cursor()
+
+    # A cursorless poll would acknowledge the first batch. A later reply
+    # can also finish earlier events in its thread on the server.
+    item = None
+    if cursor is not None:
+        page = _poll(client, cursor, set(), 0, deadline)
+        for candidate in page.get("work") or []:
+            if not isinstance(candidate, dict):
+                continue
+            for msg in candidate.get("messages", []):
+                if isinstance(msg, dict) and msg.get("event_id") == eid:
+                    if candidate.get("reply_with") is None:
+                        _handle_delivery_ids([eid])
+                        return None
+                    item = _isolated(_route(candidate, eid), msg)
+                    break
+    if item is None:
+        try:
+            item = call_with_retry(lambda: _read_single(client, eid, routes[eid]),
+                                   deadline, "get_thread")
+        except FilamentError as exc:
+            if exc.auth:
+                raise
+            item = None
+    with _state_guard():
+        if delivery != _load_delivery_locked() or eid in _load_replied() or eid in _holds():
+            return None
+        if item is None:
+            return {"work": [], "quarantined": [_hold_locked(delivery, eid, "unavailable")]}
+        attempts[eid] = attempts.get(eid, 0) + 1
+        delivery["last"] = [eid]
+        _save_delivery_locked(delivery)
+    return {"work": [item], "cursor": delivery["cursor"]}
 
 
 def _prepare_delivery(out):
     """Annotate answered messages and merge outstanding delivery ids."""
     replied = _load_replied()
     ids = []
+    routes = {}
+    hidden = _holds()
     consumed = set()
     for item in out["work"]:
+        for key in ("context", "thread"):
+            if hidden and key in item:
+                item[key] = [m for m in item[key] if m.get("event_id") not in hidden]
         for field in ("messages", "context"):
             for message in item.get(field, []):
                 if not isinstance(message, dict):
@@ -1317,8 +1513,11 @@ def _prepare_delivery(out):
                         consumed.add(event_id)
                     else:
                         ids.append(event_id)
+                        routes[event_id] = _route(item, event_id)
                 if event_id in replied:
                     message["already_answered"] = True
+    if hidden:
+        _redact_embeds(out["work"], hidden)
     _trim_context(out)
     with _state_guard():
         previous = _load_delivery_locked()
@@ -1326,7 +1525,13 @@ def _prepare_delivery(out):
         pending = [eid for eid in pending if eid not in consumed]
         if pending:
             since = previous.get("since") if previous else None
+            prior = previous or {}
+            attempts = prior.get("attempts", {})
+            if len(ids) == 1:
+                attempts[ids[0]] = attempts.get(ids[0], 0) + 1
             _save_delivery_locked({"cursor": out.get("cursor"), "ids": pending,
+                                   "routes": {**prior.get("routes", {}), **routes},
+                                   "attempts": attempts, "last": ids,
                                    "since": since if since is not None
                                    else int(time.time())})
         else:
@@ -1361,10 +1566,20 @@ def _split_work(work):
     state), so a resurfaced item must not end the listen — filter it out.
     """
     replied = _load_replied()
+    hidden = _holds()
     fresh, answered = [], set()
     for item in work:
         if not isinstance(item, dict):
             continue
+        if hidden and item.get("messages"):
+            visible = [m for m in item["messages"]
+                       if isinstance(m, dict) and m.get("event_id") not in hidden]
+            if len(visible) != len(item["messages"]):
+                if not visible:
+                    continue
+                if item.get("reply_with"):
+                    item.update(_route(item, visible[-1]["event_id"]))
+                item["messages"] = visible
         ids = [m.get("event_id") for m in item.get("messages", [])
                if isinstance(m, dict) and m.get("event_id")]
         if ids and all(i in replied for i in ids):
@@ -1544,6 +1759,13 @@ def _listen_loop(client, deadline, wait, on_delivery=None):
         if e.auth:
             raise
         diag(f"handshake failed ({e}) — continuing to poll anyway")
+    recovered = _recover_delivery(client, deadline)
+    if recovered is not None:
+        recovered["timing"] = _timing(time.time())
+        if recovered["work"] and on_delivery is not None:
+            on_delivery(recovered)
+        print(json.dumps(recovered))
+        return 0
     # The identity read and heartbeat wait until the first poll comes back
     # empty: work that arrived while the previous turn was answering is
     # handed over without those round trips.
@@ -1704,6 +1926,13 @@ def build_parser():
                     help="upload the original file without head-shot "
                          "cropping")
 
+    quarantine = sub.add_parser("quarantine", help="hold one message or manage holds")
+    action = quarantine.add_mutually_exclusive_group()
+    action.add_argument("event_id", nargs="?")
+    action.add_argument("--list", action="store_true")
+    action.add_argument("--retry", metavar="ID")
+    action.add_argument("--dismiss", metavar="ID")
+
     sub.add_parser("self", help="print the agent's identity (get_self)")
     sub.add_parser("hello", help="first-contact hello to the principal")
     sub.add_parser("reset", help="clear state markers")
@@ -1726,6 +1955,8 @@ def main(argv=None):
 
     client = Client()
     try:
+        if args.cmd == "quarantine":
+            return cmd_quarantine(client, args)
         if args.cmd == "ensure":
             return cmd_ensure()
         if args.cmd == "listen":

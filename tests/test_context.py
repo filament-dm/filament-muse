@@ -355,6 +355,7 @@ class ContextTests(unittest.TestCase):
     def test_both_listener_branches_preserve_work_and_reply_targets(self):
         for budget, poll_wait, enrichment_deadline in ((100, 30, 1100), (10, 0, 1020)):
             with self.subTest(budget=budget):
+                filament._remove_state("last_delivery.json")
                 item = work_item(thread_id="root")
                 original_messages = json.dumps(item["messages"])
                 original_reply = json.dumps(item["reply_with"])
@@ -389,6 +390,7 @@ class ContextTests(unittest.TestCase):
     def test_listener_prints_work_after_read_failure_in_both_branches(self):
         for budget in (100, 10):
             with self.subTest(budget=budget):
+                filament._remove_state("last_delivery.json")
                 item = work_item()
                 client = FakeClient({"get_recent_messages": filament.FilamentError("boom")},
                                     polls=[{"work": [item]}])
@@ -443,6 +445,7 @@ class ContextTests(unittest.TestCase):
     def test_output_trim_in_both_listener_branches_is_round_robin(self):
         for budget in (100, 10):
             with self.subTest(budget=budget):
+                filament._remove_state("last_delivery.json")
                 history = [{"event_id": str(i), "body": "é" * 3000, "ts": i}
                            for i in range(100)]
                 items = [work_item(channel_id=str(i), is_backchannel=True) for i in range(3)]
